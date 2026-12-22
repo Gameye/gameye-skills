@@ -4,7 +4,7 @@
 
 **Teach your coding agent to ship multiplayer.**
 
-[Agent Skills](https://agentskills.io) that give Claude Code, Cursor, Copilot, and any
+[Agent Skills](https://agentskills.io) that give Claude Code, Codex, Cursor, Copilot, and any
 SKILL.md-compatible coding agent the procedural knowledge to take a game from
 "single-player build on my laptop" to "authoritative dedicated servers running
 worldwide" on [Gameye](https://gameye.com), the managed game server hosting platform.
@@ -102,6 +102,30 @@ When you enable it, Claude Code asks for two settings:
 The MCP server settings need a recent version of Claude Code. If you only want the
 skills, use the `skills` CLI above instead.
 
+### As a Codex plugin (skills + MCP server)
+
+This repository is also a Codex plugin marketplace. From your terminal:
+
+```bash
+codex plugin marketplace add gameye/gameye-skills
+codex plugin add gameye@gameye
+```
+
+The plugin installs all twelve skills and the [Gameye MCP server](#gameye-mcp-server).
+Out of the box, the bundled MCP server runs in tokenless mode (offline tools only). To
+enable live account tools without storing credentials in Codex config, export
+`GAMEYE_API_TOKEN` from your secret manager or shell profile before starting Codex (and
+`GAMEYE_ENV=production` for enterprise accounts; `sandbox` is the default — see
+[Which host is yours](#which-host-is-yours)). Codex forwards both variables to the
+bundled server automatically via `env_vars`.
+
+If you only want the skills, use the `skills` CLI above instead. To register the MCP
+server in Codex without the plugin:
+
+```bash
+codex mcp add gameye --env GAMEYE_API_TOKEN="$GAMEYE_API_TOKEN" -- npx -y gameye-mcp@0
+```
+
 ### Manual copy
 
 Skills are plain `SKILL.md` files. Copy the directories you want from `skills/` into your
@@ -117,14 +141,15 @@ conversation. The skills teach the agent *how to build for* Gameye; the MCP serv
 *operate* Gameye. Both use the same environment variables (`GAMEYE_API_TOKEN`,
 `GAMEYE_ENV`).
 
-The Claude Code plugin above bundles it and keeps the token in secure storage; prefer
-it. For other MCP clients, export `GAMEYE_API_TOKEN` from your secret manager or shell
-profile, then run:
+The Claude Code and Codex plugins above bundle it; prefer them. For other MCP clients,
+export `GAMEYE_API_TOKEN` from your secret manager or shell profile, then run:
 
 ```bash
 npx -y gameye-mcp
 # Claude Code without the plugin:
 claude mcp add gameye -e GAMEYE_API_TOKEN="$GAMEYE_API_TOKEN" -- npx -y gameye-mcp@0
+# Codex without the plugin:
+codex mcp add gameye --env GAMEYE_API_TOKEN="$GAMEYE_API_TOKEN" -- npx -y gameye-mcp@0
 ```
 
 On Windows, start it through `cmd /c` (`-- cmd /c npx -y gameye-mcp@0`); the
@@ -154,6 +179,8 @@ without waiting for a release.
   you ask it to. To turn auto-update on, open `/plugin`, go to **Marketplaces**, select
   `gameye`, and choose **Enable auto-update**. Or update by hand with
   `/plugin marketplace update gameye`.
+- **Codex plugin:** run `codex plugin marketplace upgrade gameye`, then re-run
+  `codex plugin add gameye@gameye` to install the updated snapshot.
 - **With the Gameye MCP server:** `gameye_update_skills` checks your installs (skills
   CLI, user-wide or project, and the Claude Code plugin) against the latest pack, and
   updates them through the same tools when you agree. The `gameye` skill asks your

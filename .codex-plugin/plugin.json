@@ -1,0 +1,40 @@
+{
+  "name": "gameye",
+  "version": "1.7.1",
+  "description": "Teach your coding agent to ship multiplayer: skills for authoritative server design, engine server builds, containerization, the Gameye sessions API, matchmaking and launch, plus the bundled Gameye MCP server.",
+  "author": {
+    "name": "Gameye B.V.",
+    "url": "https://gameye.com"
+  },
+  "homepage": "https://github.com/gameye/gameye-skills",
+  "repository": "https://github.com/gameye/gameye-skills",
+  "license": "MIT",
+  "keywords": [
+    "gameye",
+    "gamedev",
+    "multiplayer",
+    "dedicated-servers",
+    "game-server-hosting",
+    "mcp"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.codex-plugin/mcp.json",
+  "interface": {
+    "displayName": "Gameye",
+    "shortDescription": "Ship dedicated multiplayer game servers on Gameye",
+    "longDescription": "Twelve server-verified skills for designing authoritative game servers, building headless Unity, Unreal, Godot, and Node.js servers, containerizing for Gameye, wiring the Sessions API and matchmaking, and launching to production, plus the bundled Gameye MCP server.",
+    "developerName": "Gameye B.V.",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Interactive",
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://gameye.com",
+    "defaultPrompt": [
+      "Help me containerize and deploy my dedicated game server on Gameye",
+      "Wire my matchmaking backend to start and manage Gameye sessions",
+      "Troubleshoot why my Gameye game server session is not starting"
+    ]
+  }
+}

@@ -25,13 +25,16 @@ Checks (each failure is collected; exit code 1 if any):
   templates    each engine skill (gameye-<engine>-server) carries one marker pair
                per template kind, and nowhere else (see "Template markers" below).
   reference    the generated api-reference.md is current.
-  manifests    .claude-plugin/marketplace.json and plugin.json parse; plugin.json
-               has no `version` (updates track the commit SHA); the
-               marketplace entry's source resolves to the repo root, which holds
-               skills/, and lists no `skills` (that would disable default
-               scanning); the bundled MCP server pins `gameye-mcp@<major>` and
-               every `${user_config.KEY}` it uses is declared, with the token
-               option marked sensitive.
+  manifests    .claude-plugin/marketplace.json, .claude-plugin/plugin.json,
+               .agents/plugins/marketplace.json, .codex-plugin/plugin.json and
+               its referenced MCP config parse and stay in sync (names, paths,
+               descriptions, metadata, pinned `gameye-mcp@<major>`). Claude
+               plugin.json has no `version` (updates track the commit SHA) and
+               declares every `${user_config.KEY}` it uses with the token
+               option marked sensitive; Codex plugin.json pins semver `version`
+               matching the pack version, points `skills` at `./skills/`, and
+               bundles `gameye-mcp@<major>` with `env_vars` and no Claude
+               `${user_config.*}` placeholders.
   versioning   (PR mode) a changed skill -- anything under skills/<name>/,
                frontmatter description included; spec/overrides.yaml,
                client.yaml and webhook.yaml count as gameye-sessions-api --
@@ -171,10 +174,16 @@ JSON_LOOKBACK_LINES = 6
 
 MARKETPLACE_MANIFEST = Path(".claude-plugin/marketplace.json")
 PLUGIN_MANIFEST = Path(".claude-plugin/plugin.json")
+CODEX_MARKETPLACE_MANIFEST = Path(".agents/plugins/marketplace.json")
+CODEX_PLUGIN_MANIFEST = Path(".codex-plugin/plugin.json")
 MCP_PACKAGE = "gameye-mcp"
 MCP_PIN_RE = re.compile(rf"^{re.escape(MCP_PACKAGE)}@(\d+)$")
+SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
 USER_CONFIG_REF_RE = re.compile(r"\$\{user_config\.([A-Za-z_][A-Za-z0-9_]*)\}")
 TOKEN_ENV = "GAMEYE_API_TOKEN"
+ENV_ENV = "GAMEYE_ENV"
+CODEX_INSTALL_POLICIES = frozenset({"AVAILABLE", "INSTALLED_BY_DEFAULT", "NOT_AVAILABLE"})
+CODEX_AUTH_POLICIES = frozenset({"ON_INSTALL", "ON_USE"})
 
 
 # ------------------------------------------------------------------ helpers
@@ -996,11 +1005,42 @@ def load_manifest(root: Path, rel: Path, errors: list[str]) -> dict | None:
     return data
 
 
+def _is_safe_rel_path(value: object, *, allow_dot: bool = False) -> bool:
+    if not isinstance(value, str) or not value:
+        return False
+    if not (value.startswith("./") or (allow_dot and value == ".")):
+        return False
+    return ".." not in Path(value).parts
+
+
+def _resolved_within(root: Path, rel: str) -> Path | None:
+    resolved_root = root.resolve()
+    target = (resolved_root / rel).resolve()
+    try:
+        target.relative_to(resolved_root)
+    except ValueError:
+        return None
+    return target
+
+
 def check_manifests(root: Path, errors: list[str]) -> None:
-    market = load_manifest(root, MARKETPLACE_MANIFEST, errors)
-    plugin = load_manifest(root, PLUGIN_MANIFEST, errors)
+    claude_market = load_manifest(root, MARKETPLACE_MANIFEST, errors)
+    claude_plugin = load_manifest(root, PLUGIN_MANIFEST, errors)
+    claude_mcp_major = check_claude_manifests(root, claude_market, claude_plugin, errors)
+
+    codex_market = load_manifest(root, CODEX_MARKETPLACE_MANIFEST, errors)
+    codex_plugin = load_manifest(root, CODEX_PLUGIN_MANIFEST, errors)
+    codex_mcp_major = check_codex_manifests(root, codex_market, codex_plugin, errors)
+
+    check_manifest_sync(claude_market, claude_plugin, claude_mcp_major,
+                        codex_market, codex_plugin, codex_mcp_major, errors)
+
+
+def check_claude_manifests(root: Path, market: dict | None, plugin: dict | None,
+                           errors: list[str]) -> str | None:
     m, p = f"manifest: {MARKETPLACE_MANIFEST}", f"manifest: {PLUGIN_MANIFEST}"
     plugin_name = plugin.get("name") if plugin else None
+    mcp_major: str | None = None
 
     if plugin is not None:
         if not isinstance(plugin_name, str) or not NAME_RE.match(plugin_name):
@@ -1008,7 +1048,7 @@ def check_manifests(root: Path, errors: list[str]) -> None:
         if "version" in plugin:
             errors.append(f"{p}: remove `version`; without it Claude Code updates track the "
                           "commit SHA, and a forgotten bump can't block updates")
-        check_mcp_servers(plugin, p, errors)
+        mcp_major = check_mcp_servers(plugin, p, errors)
 
     if market is not None:
         if not isinstance(market.get("name"), str) or not market["name"]:
@@ -1019,11 +1059,11 @@ def check_manifests(root: Path, errors: list[str]) -> None:
         entries = market.get("plugins")
         if not isinstance(entries, list) or not entries:
             errors.append(f"{m}: `plugins` must be a non-empty array")
-            return
+            return mcp_major
         entry = next((e for e in entries if isinstance(e, dict) and e.get("name") == plugin_name), None)
         if entry is None:
             errors.append(f"{m}: no plugin entry named {plugin_name!r} (must match plugin.json `name`)")
-            return
+            return mcp_major
         if "version" in entry:
             errors.append(f"{m}: plugin entry {plugin_name!r} sets `version`; omit it")
         if "skills" in entry:
@@ -1033,25 +1073,28 @@ def check_manifests(root: Path, errors: list[str]) -> None:
         if not isinstance(source, str) or not (source == "." or source.startswith("./")):
             errors.append(f"{m}: plugin entry {plugin_name!r} source must be a relative path "
                           f"(`.` or `./...`), got {source!r}")
-            return
+            return mcp_major
         if (root / source).resolve() != root.resolve():
             errors.append(f"{m}: plugin entry {plugin_name!r} source {source!r} must resolve to the "
                           "repository root")
-            return
+            return mcp_major
         if not any((d / "SKILL.md").is_file() for d in (root / "skills").glob("*/")):
             errors.append(f"{m}: plugin source {source!r} has no skills/<name>/SKILL.md directories")
 
+    return mcp_major
 
-def check_mcp_servers(plugin: dict, where: str, errors: list[str]) -> None:
+
+def check_mcp_servers(plugin: dict, where: str, errors: list[str]) -> str | None:
     servers = plugin.get("mcpServers")
     if not isinstance(servers, dict) or not servers:
         errors.append(f"{where}: `mcpServers` must bundle the {MCP_PACKAGE} server inline")
-        return
+        return None
     user_config = plugin.get("userConfig") or {}
     if not isinstance(user_config, dict):
         errors.append(f"{where}: `userConfig` must be an object")
         user_config = {}
     found = False
+    pinned_major: str | None = None
     for name, server in servers.items():
         if not isinstance(server, dict):
             errors.append(f"{where}: mcpServers.{name} must be an object")
@@ -1062,9 +1105,12 @@ def check_mcp_servers(plugin: dict, where: str, errors: list[str]) -> None:
             continue
         found = True
         for package in packages:
-            if not MCP_PIN_RE.match(package):
+            match = MCP_PIN_RE.match(package)
+            if not match:
                 errors.append(f"{where}: mcpServers.{name} runs `{package}`; pin a major version "
                               f"as `{MCP_PACKAGE}@<major>`")
+            elif pinned_major is None:
+                pinned_major = match.group(1)
         env = server.get("env") or {}
         if not isinstance(env, dict):
             errors.append(f"{where}: mcpServers.{name}.env must be an object")
@@ -1084,6 +1130,192 @@ def check_mcp_servers(plugin: dict, where: str, errors: list[str]) -> None:
                           "`${user_config.KEY}`, never a literal")
     if not found:
         errors.append(f"{where}: no mcpServers entry runs `{MCP_PACKAGE}@<major>`")
+    return pinned_major
+
+
+def check_codex_manifests(root: Path, market: dict | None, plugin: dict | None,
+                          errors: list[str]) -> str | None:
+    m, p = f"manifest: {CODEX_MARKETPLACE_MANIFEST}", f"manifest: {CODEX_PLUGIN_MANIFEST}"
+    plugin_name = plugin.get("name") if plugin else None
+    mcp_major: str | None = None
+    plugin_category: str | None = None
+
+    if plugin is not None:
+        if not isinstance(plugin_name, str) or not NAME_RE.match(plugin_name):
+            errors.append(f"{p}: `name` missing or not kebab-case")
+        version = plugin.get("version")
+        if not isinstance(version, str) or not SEMVER_RE.match(version):
+            errors.append(f"{p}: `version` must be a semver string (`X.Y.Z`), got {version!r}")
+        else:
+            pack_skill = root / "skills" / PACK_SKILL / "SKILL.md"
+            expected_pack = pack_version(pack_skill.read_text(encoding="utf-8")) if pack_skill.is_file() else None
+            if expected_pack is not None and version != expected_pack:
+                errors.append(f"{p}: `version` {version!r} != Pack version {expected_pack!r} "
+                              f"in skills/{PACK_SKILL}/SKILL.md")
+        for field in ("description", "license", "homepage", "repository"):
+            val = plugin.get(field)
+            if not isinstance(val, str) or not val.strip():
+                errors.append(f"{p}: `{field}` missing or empty")
+        author = plugin.get("author")
+        if not isinstance(author, dict) or not isinstance(author.get("name"), str) or not author["name"].strip():
+            errors.append(f"{p}: `author.name` missing or empty")
+        keywords = plugin.get("keywords")
+        if not isinstance(keywords, list) or not keywords or not all(isinstance(k, str) and k.strip() for k in keywords):
+            errors.append(f"{p}: `keywords` must be a non-empty array of strings")
+
+        skills_path = plugin.get("skills")
+        if not _is_safe_rel_path(skills_path):
+            errors.append(f"{p}: `skills` must be a relative path starting with `./`, got {skills_path!r}")
+        else:
+            resolved_skills = _resolved_within(root, skills_path)
+            if resolved_skills != (root / "skills").resolve():
+                errors.append(f"{p}: `skills` path {skills_path!r} must resolve to `skills/`")
+            elif not any((d / "SKILL.md").is_file() for d in resolved_skills.glob("*/")):
+                errors.append(f"{p}: `skills` path {skills_path!r} has no skills/<name>/SKILL.md directories")
+
+        interface = plugin.get("interface")
+        if not isinstance(interface, dict):
+            errors.append(f"{p}: `interface` must be an object")
+        else:
+            for field in ("displayName", "shortDescription", "category"):
+                val = interface.get(field)
+                if not isinstance(val, str) or not val.strip():
+                    errors.append(f"{p}: `interface.{field}` missing or empty")
+            if isinstance(interface.get("category"), str) and interface["category"].strip():
+                plugin_category = interface["category"]
+
+        mcp_ref = plugin.get("mcpServers")
+        if not _is_safe_rel_path(mcp_ref):
+            errors.append(f"{p}: `mcpServers` must be a relative path starting with `./` to a Codex MCP JSON file")
+        else:
+            mcp_target = _resolved_within(root, mcp_ref)
+            if mcp_target is None:
+                errors.append(f"{p}: `mcpServers` path {mcp_ref!r} escapes the repository root")
+            else:
+                mcp_rel = mcp_target.relative_to(root.resolve())
+                mcp_data = load_manifest(root, mcp_rel, errors)
+                if mcp_data is not None:
+                    mcp_major = check_codex_mcp_file(mcp_data, f"manifest: {mcp_rel}", errors)
+
+    if market is not None:
+        if not isinstance(market.get("name"), str) or not market["name"].strip():
+            errors.append(f"{m}: `name` missing")
+        interface = market.get("interface")
+        if not isinstance(interface, dict) or not isinstance(interface.get("displayName"), str) or not interface["displayName"].strip():
+            errors.append(f"{m}: `interface.displayName` missing or empty")
+        entries = market.get("plugins")
+        if not isinstance(entries, list) or not entries:
+            errors.append(f"{m}: `plugins` must be a non-empty array")
+            return mcp_major
+        entry = next((e for e in entries if isinstance(e, dict) and e.get("name") == plugin_name), None)
+        if entry is None:
+            errors.append(f"{m}: no plugin entry named {plugin_name!r} (must match .codex-plugin/plugin.json `name`)")
+            return mcp_major
+        source = entry.get("source")
+        if not isinstance(source, dict) or source.get("source") != "local":
+            errors.append(f"{m}: plugin entry {plugin_name!r} `source` must be `{{\"source\": \"local\", \"path\": \"./\"}}`")
+        else:
+            src_path = source.get("path")
+            if not _is_safe_rel_path(src_path, allow_dot=True):
+                errors.append(f"{m}: plugin entry {plugin_name!r} `source.path` must be `.` or `./...`, got {src_path!r}")
+            elif _resolved_within(root, src_path) != root.resolve():
+                errors.append(f"{m}: plugin entry {plugin_name!r} `source.path` {src_path!r} must resolve to the repository root")
+        policy = entry.get("policy")
+        if policy is not None:
+            if not isinstance(policy, dict):
+                errors.append(f"{m}: plugin entry {plugin_name!r} `policy` must be an object")
+            else:
+                inst = policy.get("installation")
+                if inst is not None and inst not in CODEX_INSTALL_POLICIES:
+                    errors.append(f"{m}: plugin entry {plugin_name!r} `policy.installation` {inst!r} "
+                                  f"must be one of {', '.join(sorted(CODEX_INSTALL_POLICIES))}")
+                auth = policy.get("authentication")
+                if auth is not None and auth not in CODEX_AUTH_POLICIES:
+                    errors.append(f"{m}: plugin entry {plugin_name!r} `policy.authentication` {auth!r} "
+                                  f"must be one of {', '.join(sorted(CODEX_AUTH_POLICIES))}")
+        entry_category = entry.get("category")
+        if not isinstance(entry_category, str) or not entry_category.strip():
+            errors.append(f"{m}: plugin entry {plugin_name!r} `category` missing or empty")
+        elif plugin_category is not None and entry_category != plugin_category:
+            errors.append(f"{m}: plugin entry {plugin_name!r} `category` {entry_category!r} "
+                          f"!= .codex-plugin/plugin.json `interface.category` {plugin_category!r}")
+
+    return mcp_major
+
+
+def check_codex_mcp_file(data: dict, where: str, errors: list[str]) -> str | None:
+    servers = data.get("mcpServers")
+    if not isinstance(servers, dict) or not servers:
+        errors.append(f"{where}: `mcpServers` must be a non-empty object")
+        return None
+    found = False
+    pinned_major: str | None = None
+    for name, server in servers.items():
+        if not isinstance(server, dict):
+            errors.append(f"{where}: mcpServers.{name} must be an object")
+            continue
+        args = server.get("args") or []
+        if not isinstance(args, list):
+            errors.append(f"{where}: mcpServers.{name}.args must be an array")
+            continue
+        for arg in args:
+            if isinstance(arg, str) and USER_CONFIG_REF_RE.search(arg):
+                errors.append(f"{where}: mcpServers.{name}.args must not use Claude-specific `${{user_config.*}}`")
+        packages = [a for a in args if isinstance(a, str) and a.split("@")[0] == MCP_PACKAGE]
+        if not packages:
+            continue
+        found = True
+        for package in packages:
+            match = MCP_PIN_RE.match(package)
+            if not match:
+                errors.append(f"{where}: mcpServers.{name} runs `{package}`; pin a major version "
+                              f"as `{MCP_PACKAGE}@<major>`")
+            elif pinned_major is None:
+                pinned_major = match.group(1)
+        env = server.get("env")
+        if env is not None:
+            if not isinstance(env, dict):
+                errors.append(f"{where}: mcpServers.{name}.env must be an object")
+            else:
+                for var, value in env.items():
+                    if USER_CONFIG_REF_RE.search(str(value)):
+                        errors.append(f"{where}: mcpServers.{name}.env.{var} must not use Claude-specific `${{user_config.*}}`")
+                if TOKEN_ENV in env:
+                    errors.append(f"{where}: mcpServers.{name}.env must not set literal `{TOKEN_ENV}`; "
+                                  f"pass `{TOKEN_ENV}` through `env_vars` instead")
+        env_vars = server.get("env_vars")
+        if not isinstance(env_vars, list) or not all(isinstance(v, str) and v for v in env_vars):
+            errors.append(f"{where}: mcpServers.{name}.env_vars must list `{TOKEN_ENV}` and `{ENV_ENV}`")
+        else:
+            missing = [var for var in (TOKEN_ENV, ENV_ENV) if var not in env_vars]
+            if missing:
+                errors.append(f"{where}: mcpServers.{name}.env_vars missing {', '.join(missing)}")
+    if not found:
+        errors.append(f"{where}: no mcpServers entry runs `{MCP_PACKAGE}@<major>`")
+    return pinned_major
+
+
+def check_manifest_sync(claude_market: dict | None, claude_plugin: dict | None, claude_mcp_major: str | None,
+                        codex_market: dict | None, codex_plugin: dict | None, codex_mcp_major: str | None,
+                        errors: list[str]) -> None:
+    if claude_market and codex_market:
+        if claude_market.get("name") != codex_market.get("name"):
+            errors.append(f"manifest: marketplace `name` mismatch: {MARKETPLACE_MANIFEST} has "
+                          f"{claude_market.get('name')!r}, {CODEX_MARKETPLACE_MANIFEST} has {codex_market.get('name')!r}")
+    if claude_plugin and codex_plugin:
+        for field in ("name", "description", "license", "homepage", "repository"):
+            if claude_plugin.get(field) != codex_plugin.get(field):
+                errors.append(f"manifest: plugin `{field}` mismatch between {PLUGIN_MANIFEST} "
+                              f"and {CODEX_PLUGIN_MANIFEST}")
+        claude_display = claude_plugin.get("displayName")
+        codex_interface = codex_plugin.get("interface")
+        codex_display = codex_interface.get("displayName") if isinstance(codex_interface, dict) else None
+        if claude_display is not None and codex_display is not None and claude_display != codex_display:
+            errors.append(f"manifest: plugin displayName mismatch: {PLUGIN_MANIFEST} has "
+                          f"{claude_display!r}, {CODEX_PLUGIN_MANIFEST} has {codex_display!r}")
+    if claude_mcp_major is not None and codex_mcp_major is not None and claude_mcp_major != codex_mcp_major:
+        errors.append(f"manifest: `{MCP_PACKAGE}` major pin mismatch: Claude pins @{claude_mcp_major}, "
+                      f"Codex pins @{codex_mcp_major}")
 
 
 # ------------------------------------------------------------------ versioning

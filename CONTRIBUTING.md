@@ -64,7 +64,7 @@ When you change the body of any `SKILL.md`, the same pull request must:
 
 1. add an entry to `CHANGELOG.md` describing the change;
 2. bump that skill's `metadata.version` (semver: patch for corrections, minor for new guidance, major for changes that alter code customers have already copied, such as environment variable names or the default host);
-3. bump the `Pack version: X.Y.Z` line in `skills/gameye/SKILL.md`.
+3. bump the `Pack version: X.Y.Z` line in `skills/gameye/SKILL.md` and `version` in `.codex-plugin/plugin.json`.
 
 Changing only the pack version line does not count as a change to the `gameye` skill. The validator enforces all three in CI.
 
