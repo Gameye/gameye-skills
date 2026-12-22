@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "gameye": {
+      "command": "npx",
+      "args": ["-y", "gameye-mcp@0"],
+      "env_vars": ["GAMEYE_API_TOKEN", "GAMEYE_ENV"]
+    }
+  }
+}

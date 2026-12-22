@@ -52,6 +52,9 @@ def tree(tmp_path: Path) -> Path:
                        tmp_path / "spec/overrides.yaml"))
     write(tmp_path, "CHANGELOG.md", "# Changelog\n")
     shutil.copytree(ROOT / ".claude-plugin", tmp_path / ".claude-plugin")
+    shutil.copytree(ROOT / ".codex-plugin", tmp_path / ".codex-plugin")
+    shutil.copytree(ROOT / ".agents", tmp_path / ".agents")
+    edit_json(tmp_path, CODEX_PLUGIN, lambda d: d.update(version="1.0.0"))
     return tmp_path
 
 
@@ -236,6 +239,8 @@ def change_body(root: Path, version: str = "1.0.0") -> None:
 def bump_pack(root: Path, version: str = "1.1.0") -> None:
     write(root, "skills/gameye/SKILL.md",
           skill_text("gameye", f"# Gameye\n\nPack version: {version}\n\nSee `gameye-sessions-api` and `gameye-mcp`."))
+    if (root / CODEX_PLUGIN).is_file():
+        edit_json(root, CODEX_PLUGIN, lambda d: d.update(version=version))
 
 
 def test_body_change_without_changelog_or_bump_fails_in_pr_mode(repo: Path) -> None:
@@ -294,6 +299,9 @@ import json  # noqa: E402
 
 MARKET = ".claude-plugin/marketplace.json"
 PLUGIN = ".claude-plugin/plugin.json"
+CODEX_MARKET = ".agents/plugins/marketplace.json"
+CODEX_PLUGIN = ".codex-plugin/plugin.json"
+CODEX_MCP = ".codex-plugin/mcp.json"
 
 
 def edit_json(root: Path, rel: str, change) -> None:
@@ -384,6 +392,91 @@ def test_literal_token_fails(tree: Path) -> None:
 def test_undeclared_user_config_fails(tree: Path) -> None:
     edit_json(tree, PLUGIN, lambda d: d["userConfig"].pop("gameye_env"))
     assert any("undeclared `userConfig.gameye_env`" in e for e in manifest_errors(tree))
+
+
+@pytest.mark.parametrize("rel", [CODEX_MARKET, CODEX_PLUGIN, CODEX_MCP])
+def test_missing_codex_manifest_fails(tree: Path, rel: str) -> None:
+    (tree / rel).unlink()
+    assert any(f"{rel} is missing" in e for e in manifest_errors(tree))
+
+
+def test_codex_version_must_be_semver_and_match_pack(tree: Path) -> None:
+    edit_json(tree, CODEX_PLUGIN, lambda d: d.update(version="latest"))
+    assert any("semver" in e for e in manifest_errors(tree))
+    edit_json(tree, CODEX_PLUGIN, lambda d: d.update(version="9.9.9"))
+    assert any("Pack version" in e for e in manifest_errors(tree))
+
+
+@pytest.mark.parametrize("path", [".", "./"])
+def test_codex_marketplace_root_source_forms_pass(tree: Path, path: str) -> None:
+    edit_json(tree, CODEX_MARKET, lambda d: d["plugins"][0]["source"].update(path=path))
+    assert manifest_errors(tree) == []
+
+
+@pytest.mark.parametrize("source", [
+    {"source": "local", "path": "./skills"},
+    {"source": "local", "path": "../other"},
+    {"source": "url", "url": "https://example.com/repo.git"},
+    "./",
+])
+def test_codex_marketplace_bad_source_fails(tree: Path, source) -> None:
+    edit_json(tree, CODEX_MARKET, lambda d: d["plugins"][0].update(source=source))
+    assert any(CODEX_MARKET in e and "source" in e for e in manifest_errors(tree))
+
+
+def test_codex_marketplace_entry_must_match_plugin_name_and_category(tree: Path) -> None:
+    edit_json(tree, CODEX_MARKET, lambda d: d["plugins"][0].update(name="other"))
+    assert any("no plugin entry named 'gameye'" in e for e in manifest_errors(tree))
+    edit_json(tree, CODEX_MARKET, lambda d: d["plugins"][0].update(name="gameye", category="Other"))
+    assert any("interface.category" in e for e in manifest_errors(tree))
+
+
+def test_codex_marketplace_bad_policy_fails(tree: Path) -> None:
+    edit_json(tree, CODEX_MARKET, lambda d: d["plugins"][0]["policy"].update(authentication="MAGIC"))
+    assert any("policy.authentication" in e for e in manifest_errors(tree))
+
+
+@pytest.mark.parametrize("skills_path", ["skills/", "./other/", "../skills/"])
+def test_codex_plugin_bad_skills_path_fails(tree: Path, skills_path: str) -> None:
+    edit_json(tree, CODEX_PLUGIN, lambda d: d.update(skills=skills_path))
+    assert any(CODEX_PLUGIN in e and "`skills`" in e for e in manifest_errors(tree))
+
+
+def test_codex_mcp_rejects_claude_user_config_and_literal_token(tree: Path) -> None:
+    edit_json(tree, CODEX_MCP, lambda d: d["mcpServers"]["gameye"].update(
+        env={"GAMEYE_API_TOKEN": "${user_config.gameye_api_token}"}
+    ))
+    errors = manifest_errors(tree)
+    assert any("Claude-specific" in e for e in errors)
+    assert any("literal `GAMEYE_API_TOKEN`" in e for e in errors)
+
+
+def test_codex_mcp_requires_env_vars_and_major_pin(tree: Path) -> None:
+    edit_json(tree, CODEX_MCP, lambda d: d["mcpServers"]["gameye"].update(
+        args=["-y", "gameye-mcp@latest"], env_vars=["GAMEYE_API_TOKEN"]
+    ))
+    errors = manifest_errors(tree)
+    assert any("pin a major version" in e for e in errors)
+    assert any("missing GAMEYE_ENV" in e for e in errors)
+
+
+def test_manifest_sync_catches_drift_between_claude_and_codex(tree: Path) -> None:
+    edit_json(tree, CODEX_MARKET, lambda d: d.update(name="other-market"))
+    assert any("marketplace `name` mismatch" in e for e in manifest_errors(tree))
+
+    edit_json(tree, CODEX_MARKET, lambda d: d.update(name="gameye"))
+    edit_json(tree, CODEX_PLUGIN, lambda d: d.update(description="Different description"))
+    assert any("plugin `description` mismatch" in e for e in manifest_errors(tree))
+
+    edit_json(tree, CODEX_PLUGIN, lambda d: d.update(
+        description=json.loads((tree / PLUGIN).read_text())["description"],
+        interface={**d["interface"], "displayName": "Other Name"},
+    ))
+    assert any("displayName mismatch" in e for e in manifest_errors(tree))
+
+    edit_json(tree, CODEX_PLUGIN, lambda d: d["interface"].update(displayName="Gameye"))
+    edit_json(tree, CODEX_MCP, lambda d: d["mcpServers"]["gameye"].update(args=["-y", "gameye-mcp@1"]))
+    assert any("major pin mismatch" in e for e in manifest_errors(tree))
 
 
 # ============================================================ review fixes
